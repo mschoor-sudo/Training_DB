@@ -8,12 +8,15 @@ Required env vars:
 
 OAuth tokens are cached in strava_token.json next to this file.
 On first run you will be prompted to authorise via a browser URL.
+
+Rate limits: 100 requests / 15 min, 1000 / day.
+Fetching streams costs 1 request per activity — use --streams sparingly.
 """
 
 import json
 import os
 import webbrowser
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from connectors.base import (
@@ -50,6 +53,18 @@ _SPORT_MAP = {
     "Workout": SPORT_CARDIO,
 }
 
+_STREAM_TYPES = [
+    "time",
+    "heartrate",
+    "velocity_smooth",
+    "cadence",
+    "altitude",
+    "latlng",
+    "watts",
+    "distance",
+    "grade_smooth",
+]
+
 
 def _map_sport(strava_type: str) -> str:
     return _SPORT_MAP.get(strava_type, SPORT_OTHER)
@@ -80,7 +95,6 @@ def _get_client():
     tokens = _load_tokens()
 
     if tokens:
-        # Refresh if expired
         from time import time
         if tokens.get("expires_at", 0) < time():
             refreshed = client.refresh_access_token(
@@ -96,7 +110,6 @@ def _get_client():
             _save_tokens(tokens)
         client.access_token = tokens["access_token"]
     else:
-        # First-time OAuth flow
         auth_url = client.authorization_url(client_id=client_id, redirect_uri=redirect_uri)
         print("\n--- Strava OAuth Setup ---")
         print("Open this URL in your browser to authorise:")
@@ -130,10 +143,9 @@ def _get_client():
 def _to_naive_utc(dt) -> datetime | None:
     if dt is None:
         return None
-    if hasattr(dt, "utctimetuple"):
-        # stravalib returns timezone-aware datetimes
-        return dt.replace(tzinfo=None) if dt.tzinfo is None else dt.astimezone(None).replace(tzinfo=None)
-    return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(None).replace(tzinfo=None)
+    return dt
 
 
 def fetch(limit: int = 100) -> list[NormalizedActivity]:
@@ -153,21 +165,11 @@ def fetch(limit: int = 100) -> list[NormalizedActivity]:
             continue
 
         duration = int(a.elapsed_time.total_seconds()) if a.elapsed_time else 0
-        from datetime import timedelta
         end = start + timedelta(seconds=duration)
 
         sport_type_str = str(a.sport_type or a.type or "")
         sport = _map_sport(sport_type_str)
         name = a.name or sport.title()
-
-        distance_m = float(a.distance) if a.distance else None
-        elevation_m = float(a.total_elevation_gain) if a.total_elevation_gain else None
-        avg_hr = int(a.average_heartrate) if a.average_heartrate else None
-        max_hr = int(a.max_heartrate) if a.max_heartrate else None
-        avg_power = int(a.average_watts) if a.average_watts else None
-        avg_cadence = int(a.average_cadence) if a.average_cadence else None
-        calories = int(a.calories) if a.calories else None
-        avg_speed = float(a.average_speed) if a.average_speed else None
 
         activities.append(
             NormalizedActivity(
@@ -178,15 +180,128 @@ def fetch(limit: int = 100) -> list[NormalizedActivity]:
                 name=name,
                 source="strava",
                 source_id=activity_id,
-                distance_m=distance_m,
-                elevation_gain_m=elevation_m,
-                avg_heart_rate=avg_hr,
-                max_heart_rate=max_hr,
-                avg_power_watts=avg_power,
-                avg_cadence=avg_cadence,
-                calories=calories,
-                avg_speed_ms=avg_speed,
+                distance_m=float(a.distance) if a.distance else None,
+                elevation_gain_m=float(a.total_elevation_gain) if a.total_elevation_gain else None,
+                avg_heart_rate=int(a.average_heartrate) if a.average_heartrate else None,
+                max_heart_rate=int(a.max_heartrate) if a.max_heartrate else None,
+                avg_power_watts=int(a.average_watts) if a.average_watts else None,
+                avg_cadence=int(a.average_cadence) if a.average_cadence else None,
+                calories=int(a.calories) if a.calories else None,
+                avg_speed_ms=float(a.average_speed) if a.average_speed else None,
             )
         )
 
     return activities
+
+
+def fetch_laps(strava_activity_id: str) -> list[dict]:
+    """
+    Fetch lap data for a single Strava activity.
+
+    Strava splits laps based on the athlete's lap button presses or
+    auto-lap settings (typically every 1 km).
+    """
+    client = _get_client()
+
+    try:
+        laps = client.get_activity_laps(int(strava_activity_id))
+    except Exception as e:
+        print(f"    [strava] Could not fetch laps for {strava_activity_id}: {e}")
+        return []
+
+    result = []
+    for lap in laps:
+        start = _to_naive_utc(lap.start_date)
+        result.append({
+            "lap_index": (lap.lap_index - 1) if lap.lap_index else 0,  # Strava is 1-based
+            "start_time": start,
+            "duration_seconds": float(lap.elapsed_time.total_seconds()) if lap.elapsed_time else None,
+            "distance_m": float(lap.distance) if lap.distance else None,
+            "avg_heart_rate": int(lap.average_heartrate) if lap.average_heartrate else None,
+            "max_heart_rate": int(lap.max_heartrate) if lap.max_heartrate else None,
+            "avg_speed_ms": float(lap.average_speed) if lap.average_speed else None,
+            "max_speed_ms": float(lap.max_speed) if lap.max_speed else None,
+            "avg_cadence": int(lap.average_cadence) if lap.average_cadence else None,
+            "avg_power_watts": int(lap.average_watts) if lap.average_watts else None,
+            "elevation_gain_m": float(lap.total_elevation_gain) if lap.total_elevation_gain else None,
+            "elevation_loss_m": None,  # Strava doesn't expose loss per lap
+            "calories": int(lap.calories) if lap.calories else None,
+        })
+
+    return result
+
+
+def fetch_streams(strava_activity_id: str) -> list[dict]:
+    """
+    Fetch time-series stream data for a single Strava activity.
+
+    Strava returns streams sampled at variable intervals (typically 1–5s).
+    Each stream type is a parallel list aligned by index.
+
+    Costs 1 API request. Be mindful of the 100 req/15min rate limit.
+    """
+    client = _get_client()
+
+    try:
+        streams = client.get_activity_streams(
+            int(strava_activity_id),
+            types=_STREAM_TYPES,
+            resolution="high",
+        )
+    except Exception as e:
+        print(f"    [strava] Could not fetch streams for {strava_activity_id}: {e}")
+        return []
+
+    if not streams:
+        return []
+
+    # All stream lists are the same length; "time" is always seconds from start
+    time_data = streams.get("time", None)
+    if time_data is None:
+        return []
+
+    def get_stream(key: str) -> list:
+        s = streams.get(key)
+        return s.data if s else [None] * len(time_data.data)
+
+    times = time_data.data
+    heartrates = get_stream("heartrate")
+    speeds = get_stream("velocity_smooth")
+    cadences = get_stream("cadence")
+    altitudes = get_stream("altitude")
+    latlngs = get_stream("latlng")
+    watts = get_stream("watts")
+    distances = get_stream("distance")
+    grades = get_stream("grade_smooth")
+
+    result = []
+    for i, t in enumerate(times):
+        latlng = latlngs[i] if latlngs[i] else [None, None]
+        result.append({
+            "time_offset_s": int(t),
+            "heart_rate": _safe_int(heartrates[i]),
+            "speed_ms": _safe_float(speeds[i]),
+            "cadence": _safe_int(cadences[i]),
+            "altitude_m": _safe_float(altitudes[i]),
+            "lat": _safe_float(latlng[0]) if latlng else None,
+            "lng": _safe_float(latlng[1]) if latlng else None,
+            "power_watts": _safe_int(watts[i]),
+            "distance_m": _safe_float(distances[i]),
+            "grade_pct": _safe_float(grades[i]),
+        })
+
+    return result
+
+
+def _safe_int(value) -> int | None:
+    try:
+        return int(value) if value is not None else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _safe_float(value) -> float | None:
+    try:
+        return float(value) if value is not None else None
+    except (ValueError, TypeError):
+        return None
