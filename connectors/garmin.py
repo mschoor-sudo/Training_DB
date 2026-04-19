@@ -248,6 +248,71 @@ def fetch_streams(garmin_activity_id: str) -> list[dict]:
     return streams
 
 
+def fetch_sleep(days_back: int = 30) -> list[dict]:
+    """
+    Fetch sleep data for the last `days_back` nights from Garmin Connect.
+
+    Returns a list of normalised sleep dicts, one per night that has data.
+    Nights with no recorded sleep (e.g. watch not worn) are silently skipped.
+
+    Garmin's sleep API is per-date, so this makes `days_back` API calls.
+    """
+    from datetime import date, timedelta as td
+
+    client = _get_client()
+    today = date.today()
+    results = []
+
+    for i in range(days_back):
+        day = today - td(days=i)
+        date_str = day.strftime("%Y-%m-%d")
+        try:
+            raw = client.get_sleep_data(date_str)
+        except Exception as e:
+            print(f"    [garmin] Could not fetch sleep for {date_str}: {e}")
+            continue
+
+        dto = (raw or {}).get("dailySleepDTO")
+        if not dto:
+            continue
+
+        sleep_id = str(dto.get("id") or f"garmin-sleep-{date_str}")
+
+        # Timestamps are milliseconds since epoch (UTC)
+        start_ms = dto.get("sleepStartTimestampGMT") or dto.get("autoSleepStartTimestampGMT")
+        end_ms = dto.get("sleepEndTimestampGMT") or dto.get("autoSleepEndTimestampGMT")
+        sleep_start = datetime.utcfromtimestamp(start_ms / 1000) if start_ms else None
+        sleep_end = datetime.utcfromtimestamp(end_ms / 1000) if end_ms else None
+
+        score_obj = dto.get("overallSleepScore") or {}
+        score = _safe_int(score_obj.get("value")) if isinstance(score_obj, dict) else _safe_int(score_obj)
+        qualifier = score_obj.get("qualifierKey") if isinstance(score_obj, dict) else None
+
+        results.append({
+            "date": datetime.combine(day, datetime.min.time()),
+            "source": "garmin",
+            "source_id": sleep_id,
+            "sleep_start": sleep_start,
+            "sleep_end": sleep_end,
+            "duration_seconds": _safe_int(dto.get("sleepTimeSeconds")),
+            "deep_sleep_seconds": _safe_int(dto.get("deepSleepSeconds")),
+            "light_sleep_seconds": _safe_int(dto.get("lightSleepSeconds")),
+            "rem_sleep_seconds": _safe_int(dto.get("remSleepSeconds")),
+            "awake_seconds": _safe_int(dto.get("awakeSleepSeconds")),
+            "awake_count": _safe_int(dto.get("awakeCount")),
+            "sleep_score": score,
+            "sleep_score_qualifier": qualifier,
+            "avg_stress": _safe_float(dto.get("avgSleepStress")),
+            "avg_spo2": _safe_float(dto.get("averageSpO2Value")),
+            "min_spo2": _safe_float(dto.get("lowestSpO2Value")),
+            "avg_respiration_rate": _safe_float(dto.get("averageRespirationValue")),
+            "min_respiration_rate": _safe_float(dto.get("lowestRespirationValue")),
+            "max_respiration_rate": _safe_float(dto.get("highestRespirationValue")),
+        })
+
+    return results
+
+
 def _safe_int(value) -> int | None:
     try:
         return int(value) if value is not None else None

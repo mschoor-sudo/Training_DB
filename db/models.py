@@ -122,3 +122,50 @@ class ActivityStream(Base):
 
     def __repr__(self) -> str:
         return f"<Stream t={self.time_offset_s}s hr={self.heart_rate} speed={self.speed_ms}>"
+
+
+class SleepSession(Base):
+    """
+    One night of sleep data from Garmin Connect.
+
+    Deduplication key: (date, source) — one record per night per source.
+    Only Garmin provides sleep data; Strava and Peloton do not.
+    """
+    __tablename__ = "sleep_sessions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+
+    # The calendar date this sleep night belongs to (date of wake-up morning)
+    date: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
+    source: Mapped[str] = mapped_column(String, nullable=False)          # "garmin"
+    source_id: Mapped[str] = mapped_column(String, nullable=False, unique=True)
+
+    sleep_start: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # UTC
+    sleep_end: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)    # UTC
+
+    # Durations in seconds
+    duration_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)   # total sleep (excl. awake)
+    deep_sleep_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    light_sleep_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    rem_sleep_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    awake_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    awake_count: Mapped[int | None] = mapped_column(Integer, nullable=True)        # times woken
+
+    # Scores and wellness metrics
+    sleep_score: Mapped[int | None] = mapped_column(Integer, nullable=True)        # 0–100
+    sleep_score_qualifier: Mapped[str | None] = mapped_column(String, nullable=True)  # EXCELLENT/GOOD/FAIR/POOR
+    avg_stress: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+    # Overnight physiology
+    avg_spo2: Mapped[float | None] = mapped_column(Float, nullable=True)           # blood O₂ %
+    min_spo2: Mapped[float | None] = mapped_column(Float, nullable=True)
+    avg_respiration_rate: Mapped[float | None] = mapped_column(Float, nullable=True)  # breaths/min
+    min_respiration_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+    max_respiration_rate: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    def __repr__(self) -> str:
+        hours = f"{self.duration_seconds / 3600:.1f}h" if self.duration_seconds else "?"
+        return f"<SleepSession date={self.date.date()} source={self.source} duration={hours} score={self.sleep_score}>"
