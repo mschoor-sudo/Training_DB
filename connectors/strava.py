@@ -110,7 +110,11 @@ def _get_client():
             _save_tokens(tokens)
         client.access_token = tokens["access_token"]
     else:
-        auth_url = client.authorization_url(client_id=client_id, redirect_uri=redirect_uri)
+        auth_url = client.authorization_url(
+            client_id=client_id,
+            redirect_uri=redirect_uri,
+            scope=["read", "activity:read_all"],
+        )
         print("\n--- Strava OAuth Setup ---")
         print("Open this URL in your browser to authorise:")
         print(f"\n  {auth_url}\n")
