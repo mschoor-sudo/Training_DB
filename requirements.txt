@@ -1,0 +1,9 @@
+pylotoncycle>=0.3.0
+garminconnect>=0.2.14
+stravalib>=1.5.0
+SQLAlchemy>=2.0.0
+python-dotenv>=1.0.0
+garth>=0.4.45
+
+# testing
+pytest>=8.0.0
